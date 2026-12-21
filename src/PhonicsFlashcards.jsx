@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import PocketBase from 'pocketbase';
+import { config } from './config';
 import {
   escapeRegExp,
   extractSpeechText,
@@ -7,10 +8,7 @@ import {
   shuffleArray,
 } from './utils/phonics';
 
-
-// Initialize the PocketBase client targeting your backend IP
-//const pb = new PocketBase('http://192.168.10.10:8090');
-const pb = new PocketBase("https://eq14x.tail2c693e.ts.net/pocketbase");
+const pb = config.pocketbaseUrl ? new PocketBase(config.pocketbaseUrl) : null;
 
 const PhonicsFlashcards = () => {
   const [originalCards, setOriginalCards] = useState([]);
@@ -88,6 +86,12 @@ const PhonicsFlashcards = () => {
   }, [stopCurrentAudio]);
 
   useEffect(() => {
+    if (!pb) {
+      setError('Missing REACT_APP_POCKETBASE_URL configuration. See .env.example.');
+      setIsLoading(false);
+      return;
+    }
+
     const fetchCards = async () => {
       try {
         const records = await pb.collection('phonics_flashcards').getFullList({
@@ -162,7 +166,11 @@ const PhonicsFlashcards = () => {
     setIsLoadingAudio(true);
 
     try {
-      const response = await fetch('https://xps15.tail2c693e.ts.net:8443/v1/audio/speech', {
+      if (!config.ttsUrl) {
+        throw new Error('Missing REACT_APP_TTS_URL configuration');
+      }
+
+      const response = await fetch(config.ttsUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -242,9 +250,15 @@ const PhonicsFlashcards = () => {
     setAudioError(null);
 
     // Step 1: Verify the spelling
+    if (!config.dictApiUrl) {
+      setIsVerifying(false);
+      alert('Missing REACT_APP_DICT_API_URL configuration.');
+      return;
+    }
+
     try {
       const response = await fetch(
-        `https://eq14x.tail2c693e.ts.net/dict/api/${encodeURIComponent(card.word)}`
+        `${config.dictApiUrl}/${encodeURIComponent(card.word)}`
       );
 
       if (verifyRequestIdRef.current !== requestId) return;
@@ -288,6 +302,12 @@ const PhonicsFlashcards = () => {
       const shouldSave = window.confirm(`Great job, "${card.word}" is spelled correctly! Do you want to save it to Liam's flashcards?`);
 
       if (shouldSave) {
+        if (!pb) {
+          alert('Missing REACT_APP_POCKETBASE_URL configuration.');
+          setCards((prevCards) => prevCards.map((c) => c.id === card.id ? { ...c, prompted: true } : c));
+          return;
+        }
+
         try {
           const savedRecord = await pb.collection('phonics_flashcards').create({
             word: card.word,

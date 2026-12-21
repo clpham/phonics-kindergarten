@@ -10,7 +10,8 @@ if (!collectionName) {
 }
 
 // 2. Initialize PocketBase
-const pb = new PocketBase("http://127.0.0.1:8090");
+const pbUrl = process.env.PB_URL || "http://127.0.0.1:8090";
+const pb = new PocketBase(pbUrl);
 
 async function downloadRecords() {
   try {

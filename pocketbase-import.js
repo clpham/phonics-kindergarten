@@ -1,13 +1,22 @@
 const PocketBase = require("pocketbase/cjs");
 const fs = require("fs");
 
-// Initialize pointing to your backend IP
-const pb = new PocketBase("http://192.168.10.10:8090");
+const pbUrl = process.env.PB_URL || process.env.REACT_APP_POCKETBASE_URL || "http://127.0.0.1:8090";
+const adminEmail = process.env.PB_ADMIN_EMAIL;
+const adminPassword = process.env.PB_ADMIN_PASSWORD;
+
+if (!adminEmail || !adminPassword) {
+  console.error("Missing PocketBase admin credentials.");
+  console.error("Usage: PB_URL=<url> PB_ADMIN_EMAIL=<email> PB_ADMIN_PASSWORD=<password> node pocketbase-import.js");
+  process.exit(1);
+}
+
+const pb = new PocketBase(pbUrl);
 
 async function importData() {
   try {
     // 1. Authenticate as admin to bypass client creation rules
-    await pb.admins.authWithPassword("ajax10g-wr0@yahoo.com", "goldeneye123X$");
+    await pb.admins.authWithPassword(adminEmail, adminPassword);
     console.log("Admin authenticated successfully.");
 
     // 2. Load the JSON file
