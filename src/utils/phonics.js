@@ -14,6 +14,125 @@ export function extractSpeechText(phrase, fallbackWord = '') {
   return (typeof fallbackWord === 'string' ? fallbackWord : '').trim();
 }
 
+export function extractPhonemeText(phrase) {
+  const raw = typeof phrase === 'string' ? phrase : '';
+  const sentences = raw
+    .split('.')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return sentences.length >= 2 ? sentences[0] : '';
+}
+
+export function buildSpeechInput(phrase, fallbackWord = '', mode = 'word') {
+  const wordText = extractSpeechText(phrase, fallbackWord);
+  const phonemeText = extractPhonemeText(phrase);
+
+  if (mode === 'phoneme') {
+    return phonemeText || wordText;
+  }
+
+  if (mode === 'sound-and-word') {
+    if (phonemeText && wordText && phonemeText.toLowerCase() !== wordText.toLowerCase()) {
+      return `${phonemeText}. ${wordText}`;
+    }
+    return wordText;
+  }
+
+  return wordText;
+}
+
+export function getCardMasteryKey(card) {
+  return String(card?.word || '').trim().toLowerCase();
+}
+
+export function filterCards(
+  allCards,
+  { category = 'All', vowel = 'All', practiceOnly = false, mastery = {} } = {}
+) {
+  return allCards.filter((card) => {
+    const cardCategory = card.category || 'Uncategorized';
+    const cardVowel = card.vowel_text || '';
+    const matchesCategory = category === 'All' || cardCategory === category;
+    const matchesVowel = vowel === 'All' || cardVowel === vowel;
+    const matchesPractice =
+      !practiceOnly || mastery[getCardMasteryKey(card)] === 'practice';
+
+    return matchesCategory && matchesVowel && matchesPractice;
+  });
+}
+
+export function getOrderedVisibleCards(
+  allCards,
+  {
+    category = 'All',
+    vowel = 'All',
+    practiceOnly = false,
+    mastery = {},
+    isShuffled = false,
+    shuffledOrder = null,
+  } = {}
+) {
+  const filtered = filterCards(allCards, { category, vowel, practiceOnly, mastery });
+
+  if (!isShuffled || !Array.isArray(shuffledOrder)) {
+    return filtered;
+  }
+
+  const positionMap = new Map();
+  shuffledOrder.forEach((id, index) => {
+    positionMap.set(id, index);
+  });
+
+  return filtered
+    .map((card, originalIndex) => ({
+      card,
+      originalIndex,
+      sortPos: positionMap.has(card.id) ? positionMap.get(card.id) : Number.MAX_SAFE_INTEGER,
+    }))
+    .sort((a, b) => a.sortPos - b.sortPos || a.originalIndex - b.originalIndex)
+    .map((entry) => entry.card);
+}
+
+export function findMatchingCards(allCards, query, limit = 8) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return [];
+
+  const scored = [];
+  const seenIds = new Set();
+
+  for (const card of allCards) {
+    if (seenIds.has(card.id)) continue;
+
+    const word = String(card.word || '').toLowerCase();
+    const vowel = String(card.vowel_text || '').toLowerCase();
+    const category = String(card.category || '').toLowerCase();
+
+    let rank = -1;
+    if (word === q) rank = 0;
+    else if (vowel === q) rank = 1;
+    else if (word.startsWith(q)) rank = 2;
+    else if (vowel.startsWith(q)) rank = 3;
+    else if (word.includes(q)) rank = 4;
+    else if (category.includes(q)) rank = 5;
+
+    if (rank !== -1) {
+      seenIds.add(card.id);
+      scored.push({ card, rank, word });
+    }
+  }
+
+  return scored
+    .sort(
+      (a, b) =>
+        a.rank - b.rank ||
+        a.word.length - b.word.length ||
+        a.word.localeCompare(b.word)
+    )
+    .slice(0, limit)
+    .map((entry) => entry.card);
+}
+
 export function splitPhonicsChunks(word, targetVowel = '') {
   if (!word) return [];
 
