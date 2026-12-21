@@ -1,5 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import PocketBase from 'pocketbase';
+import {
+  escapeRegExp,
+  extractSpeechText,
+  splitPhonicsChunks,
+  shuffleArray,
+} from './utils/phonics';
 
 
 // Initialize the PocketBase client targeting your backend IP
@@ -19,6 +25,67 @@ const PhonicsFlashcards = () => {
   const [searchTerm, setSearchTerm] = useState('');
 
   const [isVerifying, setIsVerifying] = useState(false);
+  const [isLoadingAudio, setIsLoadingAudio] = useState(false);
+  const [audioError, setAudioError] = useState(null);
+
+  const audioRef = useRef(null);
+  const audioCacheRef = useRef(new Map());
+  const blendTimerRef = useRef(null);
+  const ttsAbortRef = useRef(null);
+  const verifyRequestIdRef = useRef(0);
+  const confirmTimerRef = useRef(null);
+
+  const stopCurrentAudio = useCallback(() => {
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
+
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.onended = null;
+      audioRef.current.onerror = null;
+      audioRef.current.currentTime = 0;
+      audioRef.current = null;
+    }
+
+    if (blendTimerRef.current) {
+      clearTimeout(blendTimerRef.current);
+      blendTimerRef.current = null;
+    }
+    setIsBlending(false);
+
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+
+    setIsLoadingAudio(false);
+  }, []);
+
+  const resetTransientInteraction = useCallback(() => {
+    verifyRequestIdRef.current += 1;
+    if (confirmTimerRef.current) {
+      clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    stopCurrentAudio();
+    setIsVerifying(false);
+    setAudioError(null);
+  }, [stopCurrentAudio]);
+
+  useEffect(() => {
+    const cache = audioCacheRef.current;
+    return () => {
+      verifyRequestIdRef.current += 1;
+      if (confirmTimerRef.current) {
+        clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = null;
+      }
+      stopCurrentAudio();
+      cache.forEach((url) => URL.revokeObjectURL(url));
+      cache.clear();
+    };
+  }, [stopCurrentAudio]);
 
   useEffect(() => {
     const fetchCards = async () => {
@@ -26,11 +93,12 @@ const PhonicsFlashcards = () => {
         const records = await pb.collection('phonics_flashcards').getFullList({
           sort: 'category,vowel_text',
         });
-        
+
         setOriginalCards(records);
         setCards(records);
         setIsLoading(false);
       } catch (err) {
+        if (err?.isAbort) return;
         console.error("Error fetching flashcards:", err);
         setError("Failed to load flashcards. Please check your connection to the backend.");
         setIsLoading(false);
@@ -40,80 +108,58 @@ const PhonicsFlashcards = () => {
     fetchCards();
   }, []);
 
-  const handleTapToHear = async () => {
-    // Prevent multiple triggers if the check is already running
-    if (isVerifying) return; 
+  const triggerBlend = useCallback(() => {
+    setIsBlending(true);
+    if (blendTimerRef.current) {
+      clearTimeout(blendTimerRef.current);
+    }
+    blendTimerRef.current = setTimeout(() => {
+      setIsBlending(false);
+      blendTimerRef.current = null;
+    }, 800);
+  }, []);
 
-    // If it's a database card, OR a dynamic card that was already checked and prompted
-    if (!currentCard.id.toString().startsWith('dynamic-') || currentCard.prompted) {
-      playVoice(currentCard.tts_phrase);
+  const playAudioUrl = useCallback(async (url) => {
+    const audio = new Audio(url);
+    audioRef.current = audio;
+
+    audio.onerror = () => {
+      if (audioRef.current === audio) {
+        audioRef.current = null;
+        setAudioError('Could not play audio. Please try again.');
+      }
+    };
+
+    audio.onended = () => {
+      if (audioRef.current === audio) {
+        audioRef.current = null;
+      }
+    };
+
+    triggerBlend();
+    await audio.play();
+  }, [triggerBlend]);
+
+  const playVoice = async (phrase, fallbackWord = '') => {
+    const textToSpeak = extractSpeechText(phrase, fallbackWord);
+    if (!textToSpeak) return;
+
+    stopCurrentAudio();
+    setAudioError(null);
+
+    if (audioCacheRef.current.has(textToSpeak)) {
+      try {
+        await playAudioUrl(audioCacheRef.current.get(textToSpeak));
+      } catch (err) {
+        console.error("Failed to replay cached audio:", err);
+        setAudioError('Could not play audio. Please try again.');
+      }
       return;
     }
 
-    setIsVerifying(true); 
-
-    // Step 1: Verify the spelling
-    try {
-      //const response = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${currentCard.word}`);
-      const response = await fetch(`https://eq14x.tail2c693e.ts.net/dict/api/${currentCard.word}`);
-      
-      if (!response.ok) {
-        setIsVerifying(false); 
-        alert(`Oops! "${currentCard.word}" doesn't look like a real word. Try checking the spelling!`);
-        
-        setCards(prevCards => prevCards.filter(c => c.id !== currentCard.id));
-        setCurrentIndex(prevIndex => prevIndex > 0 ? prevIndex - 1 : 0);
-        return; 
-      }
-    } catch (error) {
-      console.error("Dictionary API Error:", error);
-      setIsVerifying(false); 
-      alert("Network error while checking the spelling. Please try again.");
-      
-      setCards(prevCards => prevCards.filter(c => c.id !== currentCard.id));
-      setCurrentIndex(prevIndex => prevIndex > 0 ? prevIndex - 1 : 0);
-      return;
-    }
-
-    // Step 2: Spelling is correct! Stop the loading indicator and play the audio
-    setIsVerifying(false); 
-    playVoice(currentCard.tts_phrase);
-
-    // Step 3: Save to PocketBase (wrapped in a timeout to let the UI update first)
-    setTimeout(async () => {
-      const shouldSave = window.confirm(`Great job, "${currentCard.word}" is spelled correctly! Do you want to save it to Liam's flashcards?`);
-      
-      if (shouldSave) {
-        try {
-          const savedRecord = await pb.collection('phonics_flashcards').create({
-            word: currentCard.word,
-            vowel_text: currentCard.vowel_text, 
-            tts_phrase: currentCard.tts_phrase,
-            category: 'Custom' 
-          });
-
-          setCards(prevCards => prevCards.map(c => c.id === currentCard.id ? savedRecord : c));
-          setOriginalCards(prevCards => [...prevCards, savedRecord]);
-          
-          alert("Word saved successfully!");
-        } catch (dbError) {
-          console.error("Database save error:", dbError);
-          alert("The spelling is correct, but there was an error saving it to PocketBase.");
-          
-          // Mark as prompted even if the save fails so it doesn't loop
-          setCards(prevCards => prevCards.map(c => c.id === currentCard.id ? { ...c, prompted: true } : c));
-        }
-      } else {
-        // User clicked cancel. Mark the card so it only plays audio on future taps.
-        setCards(prevCards => prevCards.map(c => c.id === currentCard.id ? { ...c, prompted: true } : c));
-      }
-    }, 100); 
-  };
-
-  const playVoice = async (phrase) => {
-    // Keep your existing logic to isolate the target word
-    const sentences = phrase.split('.').map(s => s.trim()).filter(Boolean);
-    const textToSpeak = sentences.length >= 2 ? sentences[1] : phrase;
+    const controller = new AbortController();
+    ttsAbortRef.current = controller;
+    setIsLoadingAudio(true);
 
     try {
       const response = await fetch('https://xps15.tail2c693e.ts.net:8443/v1/audio/speech', {
@@ -121,9 +167,10 @@ const PhonicsFlashcards = () => {
         headers: {
           'Content-Type': 'application/json',
         },
+        signal: controller.signal,
         body: JSON.stringify({
           model: 'kokoro',
-          input: textToSpeak+'.',
+          input: textToSpeak + '.',
           voice: 'af_bella(2)+af_sarah(1)+am_michael(1)', // Default Kokoro voice; adjust as needed (e.g., af_bella, am_adam)
           response_format: 'mp3',
           speed: 1.00 // Must be >= 1.00
@@ -139,47 +186,155 @@ const PhonicsFlashcards = () => {
         throw new Error(`Kokoro TTS server error: ${response.status}`);
       }
 
-      // Convert the response stream to a blob and play it via HTML5 Audio
+      // Convert the response stream to a blob and cache its object URL for replay
       const audioBlob = await response.blob();
+      if (ttsAbortRef.current !== controller) {
+        return;
+      }
+
       const audioUrl = URL.createObjectURL(audioBlob);
-      const audio = new Audio(audioUrl);
-      
-      // Trigger the visual pull-apart
-      setIsBlending(true);
-      audio.play();
+      audioCacheRef.current.set(textToSpeak, audioUrl);
+      ttsAbortRef.current = null;
+      setIsLoadingAudio(false);
 
-      // Snap the word back together after a short delay (simulating blending)
-      setTimeout(() => {
-        setIsBlending(false);
-      }, 800); 
+      await playAudioUrl(audioUrl);
+    } catch (err) {
+      const isActive = ttsAbortRef.current === controller;
+      if (isActive) {
+        ttsAbortRef.current = null;
+        setIsLoadingAudio(false);
+      }
 
-      audio.onended = () => URL.revokeObjectURL(audioUrl);
+      if (err?.name === 'AbortError' || !isActive) {
+        return;
+      }
 
-      
-      // Prevent memory leaks by revoking the object URL once playback finishes
-      audio.onended = () => URL.revokeObjectURL(audioUrl);
-      //const audio = new Audio('https://eq14x.tail2c693e.ts.net/kokoro-tts/api/tts?text=' + encodeURIComponent(textToSpeak) + '&voice=af_heart&speed=0.85'); 
-      audio.play();
-    } catch (error) {
-      console.error("Failed to fetch audio from Kokoro:", error);
+      console.error("Failed to fetch audio from Kokoro:", err);
+
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          const utterance = new SpeechSynthesisUtterance(textToSpeak);
+          triggerBlend();
+          window.speechSynthesis.speak(utterance);
+          return;
+        } catch (fallbackErr) {
+          console.error("Web Speech API fallback failed:", fallbackErr);
+        }
+      }
+
+      setAudioError('Could not play audio. Please check your TTS connection.');
     }
   };
 
-const renderBlendedWord = (word, targetVowel) => {
+  const handleTapToHear = async () => {
+    const safeIdx = cards.length > 0 ? Math.min(currentIndex, cards.length - 1) : 0;
+    const card = cards[safeIdx];
+    if (!card || isVerifying) return;
+
+    // If it's a database card, OR a dynamic card that was already checked and prompted
+    if (!String(card.id).startsWith('dynamic-') || card.prompted) {
+      playVoice(card.tts_phrase, card.word);
+      return;
+    }
+
+    const requestId = ++verifyRequestIdRef.current;
+    setIsVerifying(true);
+    setAudioError(null);
+
+    // Step 1: Verify the spelling
+    try {
+      const response = await fetch(
+        `https://eq14x.tail2c693e.ts.net/dict/api/${encodeURIComponent(card.word)}`
+      );
+
+      if (verifyRequestIdRef.current !== requestId) return;
+
+      if (!response.ok) {
+        setIsVerifying(false);
+
+        if (response.status === 404) {
+          alert(`Oops! "${card.word}" doesn't look like a real word. Try checking the spelling!`);
+          const nextLength = cards.filter((c) => c.id !== card.id).length;
+          setCards((prevCards) => prevCards.filter((c) => c.id !== card.id));
+          setCurrentIndex((prevIndex) => {
+            if (nextLength === 0) return 0;
+            return Math.min(prevIndex > 0 ? prevIndex - 1 : 0, nextLength - 1);
+          });
+        } else {
+          alert('The spelling checker had an error. Please try again.');
+        }
+        return;
+      }
+    } catch (err) {
+      if (verifyRequestIdRef.current !== requestId) return;
+      console.error("Dictionary API Error:", err);
+      setIsVerifying(false);
+      alert("Network error while checking the spelling. Please try again.");
+      return;
+    }
+
+    // Step 2: Spelling is correct! Stop the loading indicator and play the audio
+    setIsVerifying(false);
+    playVoice(card.tts_phrase, card.word);
+
+    // Step 3: Save to PocketBase (wrapped in a timeout to let the UI update first)
+    if (confirmTimerRef.current) {
+      clearTimeout(confirmTimerRef.current);
+    }
+    confirmTimerRef.current = setTimeout(async () => {
+      confirmTimerRef.current = null;
+      if (verifyRequestIdRef.current !== requestId) return;
+
+      const shouldSave = window.confirm(`Great job, "${card.word}" is spelled correctly! Do you want to save it to Liam's flashcards?`);
+
+      if (shouldSave) {
+        try {
+          const savedRecord = await pb.collection('phonics_flashcards').create({
+            word: card.word,
+            vowel_text: card.vowel_text,
+            tts_phrase: card.tts_phrase,
+            category: 'Custom'
+          });
+
+          setCards((prevCards) => prevCards.map((c) => c.id === card.id ? savedRecord : c));
+          setOriginalCards((prevCards) =>
+            prevCards.some((c) => c.id === savedRecord.id) ? prevCards : [...prevCards, savedRecord]
+          );
+
+          alert("Word saved successfully!");
+        } catch (dbError) {
+          console.error("Database save error:", dbError);
+          alert("The spelling is correct, but there was an error saving it to PocketBase.");
+
+          // Mark as prompted even if the save fails so it doesn't loop
+          setCards((prevCards) => prevCards.map((c) => c.id === card.id ? { ...c, prompted: true } : c));
+        }
+      } else {
+        // User clicked cancel. Mark the card so it only plays audio on future taps.
+        setCards((prevCards) => prevCards.map((c) => c.id === card.id ? { ...c, prompted: true } : c));
+      }
+    }, 100);
+  };
+
+  const renderBlendedWord = (word, targetVowel) => {
     if (!word) return null;
 
-    // A JavaScript regex heuristic to chunk English words into syllables
-    const syllables = word.match(/[^aeiouy]*[aeiouy]+(?:[^aeiouy]*$|[^aeiouy](?=[^aeiouy]))?/gi) || [word];
+    const chunks = splitPhonicsChunks(word, targetVowel);
+    const hasAlphabeticTarget = Boolean(targetVowel && /[a-z]/i.test(targetVowel));
+    const targetLower = hasAlphabeticTarget ? targetVowel.toLowerCase() : '';
+    const highlightRegex = hasAlphabeticTarget
+      ? new RegExp(`(${escapeRegExp(targetVowel)})`, 'i')
+      : null;
 
-    return syllables.map((syllable, index) => {
-      // Check if this specific syllable contains Liam's target irregular vowel
-      let renderedSyllable = syllable;
-      if (targetVowel && syllable.toLowerCase().includes(targetVowel.toLowerCase())) {
-        const parts = syllable.split(new RegExp(`(${targetVowel})`, 'i'));
-        renderedSyllable = parts.map((part, i) => (
-          <span 
-            key={i} 
-            style={{ color: part.toLowerCase() === targetVowel.toLowerCase() ? '#E94E77' : 'inherit' }}
+    return chunks.map((chunk, index) => {
+      // Check if this specific chunk contains Liam's target irregular vowel
+      let renderedChunk = chunk;
+      if (highlightRegex && chunk.toLowerCase().includes(targetLower)) {
+        const parts = chunk.split(highlightRegex);
+        renderedChunk = parts.map((part, i) => (
+          <span
+            key={i}
+            style={{ color: part.toLowerCase() === targetLower ? '#E94E77' : 'inherit' }}
           >
             {part}
           </span>
@@ -191,8 +346,8 @@ const renderBlendedWord = (word, targetVowel) => {
           key={index}
           style={{
             display: 'inline-block',
-            color: '#333333', 
-            // Bounces and spreads the syllables apart, rather than just the vowel
+            color: '#333333',
+            // Bounces and spreads the chunks apart, rather than just the vowel
             transform: isBlending ? 'scale(1.2) translateY(-8px)' : 'scale(1)',
             margin: isBlending ? '0 15px' : '0',
             transition: 'all 0.6s cubic-bezier(0.68, -0.55, 0.265, 1.55)',
@@ -200,32 +355,33 @@ const renderBlendedWord = (word, targetVowel) => {
             paddingBottom: '4px'
           }}
         >
-          {renderedSyllable}
+          {renderedChunk}
         </span>
       );
     });
   };
 
   const nextCard = () => {
+    resetTransientInteraction();
     setCurrentIndex((prev) => (prev + 1) % cards.length);
   };
 
   const prevCard = () => {
+    resetTransientInteraction();
     setCurrentIndex((prev) => (prev - 1 + cards.length) % cards.length);
   };
 
-  // Shuffle implementation using Fisher-Yates
+  // Shuffle implementation using Fisher-Yates, preserving unsaved dynamic cards
   const toggleShuffle = () => {
+    resetTransientInteraction();
+    const dynamicCards = cards.filter((c) => String(c.id).startsWith('dynamic-'));
+    const combinedCards = [...originalCards, ...dynamicCards];
+
     if (isShuffled) {
-      setCards([...originalCards]);
+      setCards(combinedCards);
       setIsShuffled(false);
     } else {
-      const shuffled = [...originalCards];
-      for (let i = shuffled.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-      }
-      setCards(shuffled);
+      setCards(shuffleArray(combinedCards));
       setIsShuffled(true);
     }
     setCurrentIndex(0); // Reset to the first card when deck order changes
@@ -233,41 +389,49 @@ const renderBlendedWord = (word, targetVowel) => {
 
   // Fast forward feature
   const jumpToItem = () => {
-    if (!searchTerm.trim()) return;
-    
-    const target = searchTerm.trim().toLowerCase();
-    
+    const normalized = searchTerm.trim().replace(/\s+/g, ' ');
+    if (!normalized) return;
+
+    const target = normalized.toLowerCase();
+    resetTransientInteraction();
+
     // Look for an exact match in either the whole word or the vowel text
-    const index = cards.findIndex(c => 
-      c.word.toLowerCase() === target || 
+    const index = cards.findIndex((c) =>
+      c.word.toLowerCase() === target ||
       (c.vowel_text && c.vowel_text.toLowerCase() === target)
     );
-    
+
     if (index !== -1) {
       setCurrentIndex(index);
-    } else {
-      // Create a dynamic flashcard for the new word
-      const newCard = {
-        id: `dynamic-${Date.now()}`, 
-        word: target,
-        vowel_text: '⭐', // A fun indicator for Liam that this is a custom word
-        tts_phrase: `${target}. ${target}.` // Formatted to work with your existing TTS isolation logic
-      };
-      
-      // Append the new card to the end of the deck and jump to it
-      const updatedCards = [...cards, newCard];
-      setCards(updatedCards);
-      setCurrentIndex(updatedCards.length - 1);
+      setSearchTerm('');
+      return;
     }
-    
-    setSearchTerm(''); 
+
+    if (!/[a-z]/i.test(target)) {
+      return;
+    }
+
+    // Create a dynamic flashcard for the new word
+    const newCard = {
+      id: `dynamic-${Date.now()}`,
+      word: target,
+      vowel_text: '⭐', // A fun indicator for Liam that this is a custom word
+      tts_phrase: `${target}. ${target}.` // Formatted to work with your existing TTS isolation logic
+    };
+
+    // Append the new card to the end of the deck and jump to it
+    const updatedCards = [...cards, newCard];
+    setCards(updatedCards);
+    setCurrentIndex(updatedCards.length - 1);
+    setSearchTerm('');
   };
 
   if (isLoading) return <div style={styles.message}>Loading flashcards...</div>;
   if (error) return <div style={{...styles.message, color: 'red'}}>{error}</div>;
   if (cards.length === 0) return <div style={styles.message}>No flashcards found.</div>;
 
-  const currentCard = cards[currentIndex];
+  const safeIndex = cards.length > 0 ? Math.min(currentIndex, cards.length - 1) : 0;
+  const currentCard = cards[safeIndex];
 
   return (
     <div style={styles.container}>
@@ -276,7 +440,7 @@ const renderBlendedWord = (word, targetVowel) => {
       {/* New Toolbar for Shuffle and Jump Features */}
       <div style={styles.toolbar}>
         <button style={styles.toolButton} onClick={toggleShuffle}>
-          {isShuffled ? 'Sort Alphabetically' : 'Shuffle Cards'}
+          {isShuffled ? 'Default Order' : 'Shuffle Cards'}
         </button>
         
         <div style={styles.searchContainer}>
@@ -298,13 +462,22 @@ const renderBlendedWord = (word, targetVowel) => {
           {renderBlendedWord(currentCard.word, currentCard.vowel_text)}
         </p>
         <button style={styles.audioButton}>
-          {isVerifying ? '⏳ Checking spelling...' : '🔊 Tap to Hear'}
+          {isVerifying
+            ? '⏳ Checking spelling...'
+            : isLoadingAudio
+              ? '⏳ Loading audio...'
+              : '🔊 Tap to Hear'}
         </button>
+        {audioError && (
+          <div role="alert" style={styles.audioError}>
+            {audioError}
+          </div>
+        )}
       </div>
       
       <div style={styles.controls}>
         <button style={styles.navButton} onClick={prevCard}>Back</button>
-        <span style={styles.counter}>{currentIndex + 1} / {cards.length}</span>
+        <span style={styles.counter}>{safeIndex + 1} / {cards.length}</span>
         <button style={styles.navButton} onClick={nextCard}>Next</button>
       </div>
     </div>
@@ -386,6 +559,12 @@ const styles = {
     border: 'none',
     backgroundColor: '#F3F4F6',
     pointerEvents: 'none',
+  },
+  audioError: {
+    color: '#B91C1C',
+    fontSize: '1.1rem',
+    marginTop: '1rem',
+    fontWeight: 'bold',
   },
   controls: {
     display: 'flex',
