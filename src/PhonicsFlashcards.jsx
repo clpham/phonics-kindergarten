@@ -1,42 +1,31 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import PocketBase from 'pocketbase';
-import { config } from './config';
 import {
-  escapeRegExp,
   extractPhonemeText,
   buildSpeechInput,
   getCardMasteryKey,
   getOrderedVisibleCards,
   findMatchingCards,
-  splitPhonicsChunks,
   shuffleArray,
 } from './utils/phonics';
+import {
+  MASTERY_STORAGE_KEY,
+  CARDS_CACHE_STORAGE_KEY,
+  readStorageJson,
+  writeStorageJson,
+} from './utils/storage';
+import {
+  isPocketBaseConfigured,
+  fetchFlashcards,
+  createCustomFlashcard,
+} from './services/pocketbase';
+import { verifyWordSpelling } from './services/dictionary';
+import { fetchSpeechBlob } from './services/tts';
+import Toolbar from './components/Toolbar';
+import FilterBar from './components/FilterBar';
+import ProgressBar from './components/ProgressBar';
+import Flashcard from './components/Flashcard';
+import NavigationControls from './components/NavigationControls';
 import './PhonicsFlashcards.css';
-
-const pb = config.pocketbaseUrl ? new PocketBase(config.pocketbaseUrl) : null;
-
-const MASTERY_STORAGE_KEY = 'phonics_kindergarten_mastery_v1';
-const CARDS_CACHE_STORAGE_KEY = 'phonics_kindergarten_cards_cache_v1';
-
-function readStorageJson(key, fallback) {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return fallback;
-    const raw = window.localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : fallback;
-  } catch (err) {
-    console.warn(`Could not read "${key}" from localStorage:`, err);
-    return fallback;
-  }
-}
-
-function writeStorageJson(key, value) {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch (err) {
-    console.warn(`Could not write "${key}" to localStorage:`, err);
-  }
-}
 
 const PhonicsFlashcards = () => {
   const [allCards, setAllCards] = useState([]);
@@ -169,16 +158,14 @@ const PhonicsFlashcards = () => {
     setIsLoading(true);
     setError(null);
 
-    if (!pb) {
-      setError('Missing REACT_APP_POCKETBASE_URL configuration. See .env.example.');
+    if (!isPocketBaseConfigured()) {
+      setError('Missing VITE_POCKETBASE_URL configuration. See .env.example.');
       setIsLoading(false);
       return;
     }
 
     try {
-      const records = await pb.collection('phonics_flashcards').getFullList({
-        sort: 'category,vowel_text',
-      });
+      const records = await fetchFlashcards();
 
       writeStorageJson(CARDS_CACHE_STORAGE_KEY, records);
       setAllCards(records);
@@ -322,35 +309,7 @@ const PhonicsFlashcards = () => {
       setIsLoadingAudio(true);
 
       try {
-        if (!config.ttsUrl) {
-          throw new Error('Missing REACT_APP_TTS_URL configuration');
-        }
-
-        const response = await fetch(config.ttsUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          signal: controller.signal,
-          body: JSON.stringify({
-            model: 'kokoro',
-            input: `${textToSpeak}.`,
-            voice: 'af_bella(2)+af_sarah(1)+am_michael(1)',
-            response_format: 'mp3',
-            speed: 1.0,
-          }),
-        });
-
-        if (!response.ok) {
-          if (response.status === 422) {
-            const errorDetail = await response.json();
-            console.error('422 Validation Error details:', JSON.stringify(errorDetail, null, 2));
-          }
-
-          throw new Error(`Kokoro TTS server error: ${response.status}`);
-        }
-
-        const audioBlob = await response.blob();
+        const audioBlob = await fetchSpeechBlob(textToSpeak, { signal: controller.signal });
         if (ttsAbortRef.current !== controller) {
           return;
         }
@@ -405,23 +364,16 @@ const PhonicsFlashcards = () => {
     setIsVerifying(true);
     setAudioError(null);
 
-    if (!config.dictApiUrl) {
-      setIsVerifying(false);
-      showToast('error', 'Missing REACT_APP_DICT_API_URL configuration.');
-      return;
-    }
-
     try {
-      const response = await fetch(
-        `${config.dictApiUrl}/${encodeURIComponent(card.word)}`
-      );
-
+      const result = await verifyWordSpelling(card.word);
       if (verifyRequestIdRef.current !== requestId) return;
 
-      if (!response.ok) {
+      if (result.status !== 'valid') {
         setIsVerifying(false);
 
-        if (response.status === 404) {
+        if (result.status === 'missing_config') {
+          showToast('error', 'Missing VITE_DICT_API_URL configuration.');
+        } else if (result.status === 'not_found') {
           showToast(
             'error',
             `Oops! "${card.word}" doesn't look like a real word. Try checking the spelling!`
@@ -480,8 +432,8 @@ const PhonicsFlashcards = () => {
     if (!pendingSaveCard || isSavingCard) return;
     const card = pendingSaveCard;
 
-    if (!pb) {
-      showToast('error', 'Missing REACT_APP_POCKETBASE_URL configuration.');
+    if (!isPocketBaseConfigured()) {
+      showToast('error', 'Missing VITE_POCKETBASE_URL configuration.');
       setAllCards((prev) =>
         prev.map((c) => (c.id === card.id ? { ...c, prompted: true } : c))
       );
@@ -491,12 +443,7 @@ const PhonicsFlashcards = () => {
 
     setIsSavingCard(true);
     try {
-      const savedRecord = await pb.collection('phonics_flashcards').create({
-        word: card.word,
-        vowel_text: card.vowel_text,
-        tts_phrase: card.tts_phrase,
-        category: 'Custom',
-      });
+      const savedRecord = await createCustomFlashcard(card);
 
       setAllCards((prev) => {
         const replaced = prev.map((c) => (c.id === card.id ? savedRecord : c));
@@ -768,42 +715,6 @@ const PhonicsFlashcards = () => {
     }
   };
 
-  const renderBlendedWord = (word, targetVowel) => {
-    if (!word) return null;
-
-    const chunks = splitPhonicsChunks(word, targetVowel);
-    const hasAlphabeticTarget = Boolean(targetVowel && /[a-z]/i.test(targetVowel));
-    const targetLower = hasAlphabeticTarget ? targetVowel.toLowerCase() : '';
-    const highlightRegex = hasAlphabeticTarget
-      ? new RegExp(`(${escapeRegExp(targetVowel)})`, 'i')
-      : null;
-
-    return chunks.map((chunk, index) => {
-      let renderedChunk = chunk;
-      if (highlightRegex && chunk.toLowerCase().includes(targetLower)) {
-        const parts = chunk.split(highlightRegex);
-        renderedChunk = parts.map((part, i) =>
-          part.toLowerCase() === targetLower ? (
-            <span key={i} className="pf-chunk-vowel">
-              {part}
-            </span>
-          ) : (
-            <React.Fragment key={i}>{part}</React.Fragment>
-          )
-        );
-      }
-
-      return (
-        <span
-          key={index}
-          className={`pf-chunk${isBlending ? ' pf-chunk--blending' : ''}`}
-        >
-          {renderedChunk}
-        </span>
-      );
-    });
-  };
-
   if (isLoading) {
     return (
       <main className="pf-container">
@@ -855,13 +766,14 @@ const PhonicsFlashcards = () => {
       cardPhoneme.toLowerCase() !== String(currentCard.word || '').toLowerCase()
   );
 
-  const liveAnnouncement = isVerifying && currentCard
-    ? `Checking spelling for ${currentCard.word}`
-    : isLoadingAudio && currentCard
-      ? `Loading audio for ${currentCard.word}`
-      : currentCard
-        ? `Card ${safeIndex + 1} of ${visibleCards.length}: ${currentCard.word}`
-        : 'No flashcards match the current filter';
+  const liveAnnouncement =
+    isVerifying && currentCard
+      ? `Checking spelling for ${currentCard.word}`
+      : isLoadingAudio && currentCard
+        ? `Loading audio for ${currentCard.word}`
+        : currentCard
+          ? `Card ${safeIndex + 1} of ${visibleCards.length}: ${currentCard.word}`
+          : 'No flashcards match the current filter';
 
   return (
     <main className="pf-container">
@@ -901,195 +813,56 @@ const PhonicsFlashcards = () => {
         </div>
       )}
 
-      {/* Primary Toolbar */}
-      <div className="pf-toolbar">
-        <button
-          type="button"
-          className={`pf-btn pf-tool-btn${isShuffled ? ' pf-tool-btn--active' : ''}`}
-          aria-pressed={isShuffled}
-          onClick={toggleShuffle}
-        >
-          {isShuffled ? 'Default Order' : 'Shuffle Cards'}
-        </button>
+      <Toolbar
+        isShuffled={isShuffled}
+        onToggleShuffle={toggleShuffle}
+        audioMode={audioMode}
+        onToggleAudioMode={() =>
+          setAudioMode((prev) => (prev === 'word' ? 'sound-and-word' : 'word'))
+        }
+        searchTerm={searchTerm}
+        onSearchChange={(e) => {
+          setSearchTerm(e.target.value);
+          setIsSearchOpen(true);
+        }}
+        onSearchFocus={() => setIsSearchOpen(true)}
+        onSearchClose={() => setIsSearchOpen(false)}
+        onJump={jumpToItem}
+        showSuggestions={showSuggestions}
+        searchSuggestions={searchSuggestions}
+        currentCardId={currentCard?.id}
+        onSelectCard={selectCard}
+        hasExactWordMatch={hasExactWordMatch}
+        normalizedSearch={normalizedSearch}
+        onCreateDynamicCard={createDynamicCard}
+        searchWrapperRef={searchWrapperRef}
+      />
 
-        <button
-          type="button"
-          className={`pf-btn pf-tool-btn${audioMode === 'sound-and-word' ? ' pf-tool-btn--active' : ''}`}
-          aria-pressed={audioMode === 'sound-and-word'}
-          onClick={() =>
-            setAudioMode((prev) => (prev === 'word' ? 'sound-and-word' : 'word'))
-          }
-        >
-          {audioMode === 'sound-and-word' ? '🗣️ Sound + Word' : '🔊 Word Only'}
-        </button>
+      <FilterBar
+        categories={categories}
+        selectedCategory={selectedCategory}
+        onCategoryChange={handleCategoryChange}
+        vowels={vowels}
+        selectedVowel={selectedVowel}
+        onVowelChange={handleVowelChange}
+        practiceCount={practiceCount}
+        practiceOnly={practiceOnly}
+        onTogglePracticeOnly={handleTogglePracticeOnly}
+        hasActiveFilter={hasActiveFilter}
+        onClearFilters={clearFilters}
+      />
 
-        <div ref={searchWrapperRef} className="pf-search-wrapper">
-          <div className="pf-search-container">
-            <input
-              className="pf-input pf-search-input"
-              type="text"
-              role="combobox"
-              aria-expanded={showSuggestions}
-              aria-controls="pf-search-listbox"
-              aria-autocomplete="list"
-              aria-label="Search flashcards"
-              value={searchTerm}
-              onFocus={() => setIsSearchOpen(true)}
-              onChange={(e) => {
-                setSearchTerm(e.target.value);
-                setIsSearchOpen(true);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') jumpToItem();
-                else if (e.key === 'Escape') setIsSearchOpen(false);
-              }}
-              placeholder="Jump to word or vowel..."
-            />
-            <button type="button" className="pf-btn pf-tool-btn" onClick={jumpToItem}>
-              Jump
-            </button>
-          </div>
+      <ProgressBar
+        masteredCount={masteredCount}
+        practiceCount={practiceCount}
+        totalCount={allCards.length}
+        progressPercent={progressPercent}
+        confirmingReset={confirmingReset}
+        onStartReset={() => setConfirmingReset(true)}
+        onConfirmReset={handleResetProgress}
+        onCancelReset={() => setConfirmingReset(false)}
+      />
 
-          {showSuggestions && (
-            <div
-              id="pf-search-listbox"
-              className="pf-suggestions-menu"
-              role="listbox"
-              aria-label="Search suggestions"
-            >
-              {searchSuggestions.map((card) => (
-                <button
-                  key={card.id}
-                  type="button"
-                  role="option"
-                  aria-selected={currentCard?.id === card.id}
-                  className="pf-suggestion-item"
-                  onClick={() => selectCard(card)}
-                >
-                  <span className="pf-suggestion-word">{card.word}</span>
-                  <span className="pf-suggestion-meta">
-                    <span className="pf-suggestion-vowel">{card.vowel_text}</span>
-                    {card.category && (
-                      <span className="pf-suggestion-category">{card.category}</span>
-                    )}
-                  </span>
-                </button>
-              ))}
-
-              {!hasExactWordMatch && /[a-z]/i.test(normalizedSearch) && (
-                <button
-                  type="button"
-                  className="pf-suggestion-item pf-suggestion-add"
-                  onClick={() => createDynamicCard(normalizedSearch)}
-                >
-                  ➕ Add &quot;{normalizedSearch}&quot; as new card
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Category & Sound Filter Bar */}
-      <div className="pf-filter-bar">
-        <select
-          className="pf-select pf-filter-select"
-          value={selectedCategory}
-          onChange={handleCategoryChange}
-          aria-label="Filter by category"
-        >
-          <option value="All">All Categories</option>
-          {categories.map((cat) => (
-            <option key={cat} value={cat}>
-              {cat}
-            </option>
-          ))}
-        </select>
-
-        <select
-          className="pf-select pf-filter-select"
-          value={selectedVowel}
-          onChange={handleVowelChange}
-          aria-label="Filter by sound pattern"
-        >
-          <option value="All">All Sounds</option>
-          {vowels.map((vowel) => (
-            <option key={vowel} value={vowel}>
-              {vowel}
-            </option>
-          ))}
-        </select>
-
-        {(practiceCount > 0 || practiceOnly) && (
-          <button
-            type="button"
-            className={`pf-btn pf-filter-btn${practiceOnly ? ' pf-filter-btn--active' : ''}`}
-            aria-pressed={practiceOnly}
-            onClick={handleTogglePracticeOnly}
-          >
-            🔁 Practice Again ({practiceCount})
-          </button>
-        )}
-
-        {hasActiveFilter && (
-          <button
-            type="button"
-            className="pf-btn pf-clear-filter-btn"
-            onClick={clearFilters}
-          >
-            Clear Filters
-          </button>
-        )}
-      </div>
-
-      {/* Progress Bar */}
-      <div className="pf-progress-section">
-        <div className="pf-progress-header">
-          <span className="pf-progress-text">
-            ⭐ {masteredCount} / {allCards.length} Mastered
-          </span>
-          {masteredCount > 0 || practiceCount > 0 ? (
-            confirmingReset ? (
-              <span className="pf-reset-confirm-group">
-                <button
-                  type="button"
-                  className="pf-btn pf-reset-confirm-btn"
-                  onClick={handleResetProgress}
-                >
-                  Confirm Reset
-                </button>
-                <button
-                  type="button"
-                  className="pf-btn pf-reset-cancel-btn"
-                  onClick={() => setConfirmingReset(false)}
-                >
-                  Cancel
-                </button>
-              </span>
-            ) : (
-              <button
-                type="button"
-                className="pf-reset-link"
-                onClick={() => setConfirmingReset(true)}
-              >
-                Reset Progress
-              </button>
-            )
-          ) : null}
-        </div>
-        <div
-          className="pf-progress-track"
-          role="progressbar"
-          aria-valuenow={progressPercent}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-label="Flashcard mastery progress"
-        >
-          <div className="pf-progress-fill" style={{ width: `${progressPercent}%` }} />
-        </div>
-      </div>
-
-      {/* Active Card or Empty Filter State */}
       {!currentCard ? (
         <section className="pf-card" aria-label="Empty filter message">
           <p className="pf-empty-filter-text">
@@ -1103,140 +876,35 @@ const PhonicsFlashcards = () => {
         </section>
       ) : (
         <>
-          <section
-            className="pf-card"
-            aria-label="Flashcard"
+          <Flashcard
+            card={currentCard}
+            cardMasteryStatus={cardMasteryStatus}
+            hasDistinctPhoneme={hasDistinctPhoneme}
+            isBlending={isBlending}
+            isVerifying={isVerifying}
+            isLoadingAudio={isLoadingAudio}
+            audioError={audioError}
+            pendingSaveCard={pendingSaveCard}
+            isSavingCard={isSavingCard}
+            onPlayPhoneme={() =>
+              playVoice(currentCard.tts_phrase, currentCard.word, 'phoneme')
+            }
+            onTapToHear={handleTapToHear}
+            onSavePendingCard={handleSavePendingCard}
+            onDismissPendingCard={handleDismissPendingCard}
             onTouchStart={handleTouchStart}
             onTouchEnd={handleTouchEnd}
-          >
-            <div className="pf-card-badges">
-              <span className="pf-category-badge">
-                {currentCard.category || 'Phonics'}
-              </span>
-              {cardMasteryStatus === 'mastered' && (
-                <span className="pf-mastered-badge">⭐ Mastered</span>
-              )}
-              {cardMasteryStatus === 'practice' && (
-                <span className="pf-practice-badge">🔁 Practice</span>
-              )}
-            </div>
+          />
 
-            {hasDistinctPhoneme ? (
-              <button
-                type="button"
-                className="pf-vowel-btn"
-                onClick={() => playVoice(currentCard.tts_phrase, currentCard.word, 'phoneme')}
-                title="Tap to hear vowel sound"
-                aria-label={`Hear sound for ${currentCard.vowel_text}`}
-              >
-                <span>{currentCard.vowel_text}</span>
-                <span className="pf-vowel-audio-hint" aria-hidden="true">
-                  🔊
-                </span>
-              </button>
-            ) : (
-              <h2 className="pf-vowel">{currentCard.vowel_text}</h2>
-            )}
-
-            <button
-              type="button"
-              className="pf-word-trigger"
-              onClick={handleTapToHear}
-              aria-busy={isVerifying || isLoadingAudio}
-              aria-label={`Hear word ${currentCard.word}`}
-            >
-              <span className="pf-word">
-                {renderBlendedWord(currentCard.word, currentCard.vowel_text)}
-              </span>
-              <span className="pf-audio-pill">
-                {isVerifying
-                  ? '⏳ Checking spelling...'
-                  : isLoadingAudio
-                    ? '⏳ Loading audio...'
-                    : '🔊 Tap to Hear'}
-              </span>
-            </button>
-
-            {audioError && (
-              <div role="alert" className="pf-audio-error">
-                {audioError}
-              </div>
-            )}
-
-            {pendingSaveCard && pendingSaveCard.id === currentCard.id && (
-              <div
-                className="pf-save-prompt"
-                role="region"
-                aria-label="Save custom word"
-              >
-                <p className="pf-save-prompt-text">
-                  Great job! &quot;{pendingSaveCard.word}&quot; is spelled correctly. Save
-                  it to Liam&apos;s flashcards?
-                </p>
-                <div className="pf-save-prompt-actions">
-                  <button
-                    type="button"
-                    className="pf-btn pf-save-confirm-btn"
-                    onClick={handleSavePendingCard}
-                    disabled={isSavingCard}
-                  >
-                    {isSavingCard ? 'Saving...' : 'Save Word'}
-                  </button>
-                  <button
-                    type="button"
-                    className="pf-btn pf-save-dismiss-btn"
-                    onClick={handleDismissPendingCard}
-                    disabled={isSavingCard}
-                  >
-                    Not Now
-                  </button>
-                </div>
-              </div>
-            )}
-          </section>
-
-          <div className="pf-mastery-row">
-            <button
-              type="button"
-              className={`pf-btn pf-mastery-btn ${
-                cardMasteryStatus === 'mastered'
-                  ? 'pf-mastery-btn--gotit-active'
-                  : 'pf-mastery-btn--gotit'
-              }`}
-              aria-pressed={cardMasteryStatus === 'mastered'}
-              onClick={() => toggleMastery(currentCard, 'mastered')}
-            >
-              ⭐ Got It!
-            </button>
-            <button
-              type="button"
-              className={`pf-btn pf-mastery-btn ${
-                cardMasteryStatus === 'practice'
-                  ? 'pf-mastery-btn--practice-active'
-                  : 'pf-mastery-btn--practice'
-              }`}
-              aria-pressed={cardMasteryStatus === 'practice'}
-              onClick={() => toggleMastery(currentCard, 'practice')}
-            >
-              🔁 Practice Again
-            </button>
-          </div>
-
-          <div className="pf-controls">
-            <button type="button" className="pf-btn pf-nav-btn" onClick={prevCard}>
-              Back
-            </button>
-            <span className="pf-counter">
-              {safeIndex + 1} / {visibleCards.length}
-            </span>
-            <button type="button" className="pf-btn pf-nav-btn" onClick={nextCard}>
-              Next
-            </button>
-          </div>
-
-          <p className="pf-shortcut-hint">
-            Tip: Swipe card or use ← / → keys to switch cards, Space to hear
-          </p>
+          <NavigationControls
+            cardMasteryStatus={cardMasteryStatus}
+            onToggleMastered={() => toggleMastery(currentCard, 'mastered')}
+            onTogglePractice={() => toggleMastery(currentCard, 'practice')}
+            onPrev={prevCard}
+            onNext={nextCard}
+            currentIndex={safeIndex}
+            totalCount={visibleCards.length}
+          />
         </>
       )}
     </main>

@@ -1,70 +1,88 @@
-# Getting Started with Create React App
+# Liam's Phonics Flashcards
 
-This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
+An interactive, kid-friendly React flashcard app built with Vite and Vitest for practicing kindergarten phonics patterns with audio blending.
 
-## Available Scripts
+## Features
 
-In the project directory, you can run:
+* **Phonics blending & audio playback:** Tap a word card to hear it via Kokoro TTS (with in-memory caching and a Web Speech API fallback) while syllables bounce apart and highlight the target vowel pattern.
+* **Isolated phoneme sounds:** Tap the vowel badge (when a card has a distinct sound in `tts_phrase`) or toggle between **Word Only** and **Sound + Word**.
+* **Filtering & shuffle:** Filter by category (`Vowel Teams & Diphthongs`, `R-Controlled Vowels`, `Glued Sounds`, `Suffixes & Endings`, `Custom`), filter by sound pattern, shuffle while preserving unsaved custom words, and search with live suggestions.
+* **Custom words:** Add new words from search, verify spelling via the dictionary API, and save them to PocketBase with an inline confirmation prompt (no native browser dialogs).
+* **Progress tracking & offline fallback:** Mark words as **Got It!** or **Practice Again** (persisted in `localStorage`) with a mastery progress bar and offline cache fallback when PocketBase is unreachable.
+* **Accessible & mobile-ready:** Responsive layout, `>= 44px` touch targets, swipe left/right navigation, `←` / `→` / `Space` keyboard shortcuts, `:focus-visible` outlines, WCAG AA colors, `aria-live` updates, and `prefers-reduced-motion` support.
 
-### `npm start`
+## Setup
 
-Runs the app in the development mode.\
-Open [http://localhost:3000](http://localhost:3000) to view it in your browser.
+1. Copy `.env.example` to `.env.local` and configure your endpoints:
 
-The page will reload when you make changes.\
-You may also see any lint errors in the console.
+   ```bash
+   cp .env.example .env.local
+   ```
 
-### `npm test`
+   Variables:
+   * `VITE_POCKETBASE_URL` — PocketBase server URL
+   * `VITE_DICT_API_URL` — Dictionary lookup API base URL
+   * `VITE_TTS_URL` — Kokoro-compatible speech synthesis endpoint
 
-Launches the test runner in the interactive watch mode.\
-See the section about [running tests](https://facebook.github.io/create-react-app/docs/running-tests) for more information.
+2. Install dependencies:
 
-### `npm run build`
+   ```bash
+   npm install
+   ```
 
-Builds the app for production to the `build` folder.\
-It correctly bundles React in production mode and optimizes the build for the best performance.
+## Scripts
 
-The build is minified and the filenames include the hashes.\
-Your app is ready to be deployed!
+* `npm run dev` (or `npm start`) — Start the Vite development server.
+* `npm run build` — Build production bundle to `build/`.
+* `npm run preview` — Preview the production build locally.
+* `npm test` — Run all Vitest unit and accessibility tests once.
+* `npm run test:watch` — Run Vitest in watch mode.
 
-See the section about [deployment](https://facebook.github.io/create-react-app/docs/deployment) for more information.
+## Data Import / Export Scripts
 
-### `npm run eject`
+Both CLI scripts use ES modules and read configuration from environment variables:
 
-**Note: this is a one-way operation. Once you `eject`, you can't go back!**
+```bash
+PB_URL=http://127.0.0.1:8090 \
+PB_ADMIN_EMAIL=admin@example.com \
+PB_ADMIN_PASSWORD=your-password \
+node pocketbase-import.js
+```
 
-If you aren't satisfied with the build tool and configuration choices, you can `eject` at any time. This command will remove the single build dependency from your project.
+```bash
+PB_URL=http://127.0.0.1:8090 node get_pocketbase_collection_records.js phonics_flashcards
+```
 
-Instead, it will copy all the configuration files and the transitive dependencies (webpack, Babel, ESLint, etc) right into your project so you have full control over them. All of the commands except `eject` will still work, but they will point to the copied scripts so you can tweak them. At this point you're on your own.
+## Project Structure
 
-You don't have to ever use `eject`. The curated feature set is suitable for small and middle deployments, and you shouldn't feel obligated to use this feature. However we understand that this tool wouldn't be useful if you couldn't customize it when you are ready for it.
-
-## Learn More
-
-You can learn more in the [Create React App documentation](https://facebook.github.io/create-react-app/docs/getting-started).
-
-To learn React, check out the [React documentation](https://reactjs.org/).
-
-### Code Splitting
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/code-splitting](https://facebook.github.io/create-react-app/docs/code-splitting)
-
-### Analyzing the Bundle Size
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/analyzing-the-bundle-size](https://facebook.github.io/create-react-app/docs/analyzing-the-bundle-size)
-
-### Making a Progressive Web App
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/making-a-progressive-web-app](https://facebook.github.io/create-react-app/docs/making-a-progressive-web-app)
-
-### Advanced Configuration
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/advanced-configuration](https://facebook.github.io/create-react-app/docs/advanced-configuration)
-
-### Deployment
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/deployment](https://facebook.github.io/create-react-app/docs/deployment)
-
-### `npm run build` fails to minify
-
-This section has moved here: [https://facebook.github.io/create-react-app/docs/troubleshooting#npm-run-build-fails-to-minify](https://facebook.github.io/create-react-app/docs/troubleshooting#npm-run-build-fails-to-minify)
+```text
+├── index.html
+├── vite.config.js
+├── public/
+│   └── manifest.json
+├── flashcards.json
+├── pocketbase-import.js
+├── get_pocketbase_collection_records.js
+└── src/
+    ├── index.jsx
+    ├── App.jsx
+    ├── PhonicsFlashcards.jsx
+    ├── PhonicsFlashcards.css
+    ├── config.js
+    ├── setupTests.js
+    ├── components/
+    │   ├── FilterBar.jsx
+    │   ├── Flashcard.jsx
+    │   ├── NavigationControls.jsx
+    │   ├── ProgressBar.jsx
+    │   └── Toolbar.jsx
+    ├── services/
+    │   ├── dictionary.js
+    │   ├── pocketbase.js
+    │   ├── tts.js
+    │   └── services.test.js
+    └── utils/
+        ├── phonics.js
+        ├── phonics.test.js
+        └── storage.js
+```

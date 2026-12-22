@@ -1,7 +1,11 @@
-const PocketBase = require("pocketbase/cjs");
-const fs = require("fs");
+import PocketBase from "pocketbase";
+import fs from "fs";
 
-const pbUrl = process.env.PB_URL || process.env.REACT_APP_POCKETBASE_URL || "http://127.0.0.1:8090";
+const pbUrl =
+  process.env.PB_URL ||
+  process.env.VITE_POCKETBASE_URL ||
+  process.env.REACT_APP_POCKETBASE_URL ||
+  "http://127.0.0.1:8090";
 const adminEmail = process.env.PB_ADMIN_EMAIL;
 const adminPassword = process.env.PB_ADMIN_PASSWORD;
 

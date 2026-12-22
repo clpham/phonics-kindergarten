@@ -1,25 +1,15 @@
 import React from 'react';
 import { render, screen, fireEvent } from '@testing-library/react';
+import { test, expect, vi, beforeEach } from 'vitest';
 import PhonicsFlashcards from './PhonicsFlashcards';
 
-const mockGetFullList = jest.fn();
+const mockFetchFlashcards = vi.fn();
 
-jest.mock('./config', () => ({
-  config: {
-    pocketbaseUrl: 'https://example.test/pocketbase',
-    dictApiUrl: 'https://example.test/dict/api',
-    ttsUrl: 'https://example.test/v1/audio/speech',
-  },
+vi.mock('./services/pocketbase', () => ({
+  isPocketBaseConfigured: () => true,
+  fetchFlashcards: (...args) => mockFetchFlashcards(...args),
+  createCustomFlashcard: vi.fn(),
 }));
-
-jest.mock('pocketbase', () => {
-  return jest.fn().mockImplementation(() => ({
-    collection: () => ({
-      getFullList: mockGetFullList,
-      create: jest.fn(),
-    }),
-  }));
-});
 
 const sampleCards = [
   {
@@ -40,8 +30,8 @@ const sampleCards = [
 
 beforeEach(() => {
   window.localStorage.clear();
-  mockGetFullList.mockReset();
-  mockGetFullList.mockResolvedValue(sampleCards);
+  mockFetchFlashcards.mockReset();
+  mockFetchFlashcards.mockResolvedValue(sampleCards);
 });
 
 test('renders main landmark, loaded card, category badge, and aria-live announcement', async () => {

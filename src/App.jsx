@@ -1,5 +1,5 @@
-import React from "react";
-import PhonicsFlashcards from "./PhonicsFlashcards";
+import React from 'react';
+import PhonicsFlashcards from './PhonicsFlashcards';
 
 function App() {
   return (
